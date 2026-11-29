@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>タスク管理チャット</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+    <div class="app">
+        <header class="header">タスク管理チャット</header>
+
+        <!-- トーク画面 -->
+        <div id="output" class="talk"></div>
+
+        <!-- 入力欄 -->
+        <div class="form">
+            <div class="option-row">
+                <select id="priority">
+                    <option value="high">重要度：高</option>
+                    <option value="mid" selected>重要度：中</option>
+                    <option value="low">重要度：低</option>
+                </select>
+                <input type="datetime-local" id="deadline">
+            </div>
+            <div class="form-row">
+                <textarea id="text" rows="1" placeholder="タスクを入力"></textarea>
+                <button id="send">送信</button>
+            </div>
+            <p id="error" class="error"></p>
+        </div>
+    </div>
+
+    <script src="https://ajax.googleapis.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/9.1.0/firebase-app.js";
+        import {
+            getDatabase, ref, push, set, remove, onValue, onChildAdded, onChildRemoved,
+            runTransaction, serverTimestamp
+        } from "https://www.gstatic.com/firebasejs/9.1.0/firebase-database.js";
+
+        // ===== Firebaseの設定 =====
+        const firebaseConfig = {
+            apiKey: "AIzaSyDM16BhV1MQ4HWiJl75m1MW585SR3O6STo",
+            authDomain: "gs-1129.firebaseapp.com",
+            projectId: "gs-1129",
+            storageBucket: "gs-1129.firebasestorage.app",
+            messagingSenderId: "1081726911045",
+            appId: "1:1081726911045:web:29fcc35f76cd69d144d92c"
+        };
+        const app = initializeApp(firebaseConfig);
+        const db = getDatabase(app);
+
+        //保存先（チャットアプリの "chat" とは分ける）
+        const tasksRef = ref(db, "taskapp/tasks");       //タスク本体（リマインダー済みかどうかも持つ）
+        const msgsRef = ref(db, "taskapp/messages");     //トーク画面に出すメッセージ
+
+        // ===== 定数 =====
+        const MINUTE = 60 * 1000;      //1分（ミリ秒）
+        const HOUR = 60 * MINUTE;      //1時間（ミリ秒）
+        const DAY = 24 * HOUR;         //24時間（ミリ秒）
+        const PRIORITY_LABEL = { high: "高", mid: "中", low: "低" };
+
+        //お知らせのタイミング一覧（ここに行を足せば、お知らせを増やせる）
+        //kind：Firebaseに「送信済み」を記録する名前、before：期限の何ミリ秒前か、label：表示用
+        const REMINDERS = [
+            { kind: "r24", before: DAY, label: "24時間" },
+            { kind: "r1", before: HOUR, label: "1時間" },
+            { kind: "r3", before: 3 * MINUTE, label: "3分" }
+        ];
+
+        // ===== 便利な関数 =====
+        function pad(n) {
+            return String(n).padStart(2, "0");
+        }
+
+        //期限の表示：「11/30(日) 18:00」
+        function formatDeadline(ms) {
+            const d = new Date(ms);
+            const week = "日月火水木金土"[d.getDay()];
+            return (d.getMonth() + 1) + "/" + d.getDate() + "(" + week + ") " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+        }
+
+        //送信時刻の表示：今日なら「14:05」、それ以外は「11/28 14:05」
+        function formatTime(ts) {
+            if (!ts) {
+                return "";
+            }
+            const d = new Date(ts);
+            const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+            if (d.toDateString() === new Date().toDateString()) {
+                return hm;
+            }
+            return (d.getMonth() + 1) + "/" + d.getDate() + " " + hm;
+        }
+
+        function showError(message) {
+            $("#error").text(message);
+        }
+
+        // ===== タスクを送信 =====
+        function sendTask() {
+            const text = $("#text").val().trim();
+            const priority = $("#priority").val();
+            const deadlineInput = $("#deadline").val();   //例："2026-11-30T18:00"
+
+            if (text === "") {
+                showError("タスクの内容を入力してください");
+                return;
+            }
+            if (deadlineInput === "") {
+                showError("期限を入力してください");
+                return;
+            }
+
+            const deadline = new Date(deadlineInput).getTime();
+            const now = Date.now();
+            const remain = deadline - now;   //期限までの残り時間
+
+            if (remain <= 0) {
+                showError("期限は今より後の日時にしてください");
+                return;
+            }
+            showError("");
+
+            //タスク本体を保存
+            //最初から残り時間を切っているお知らせは「済み」にしておく
+            const task = {
+                text: text,
+                priority: priority,
+                deadline: deadline,
+                createdAt: serverTimestamp()
+            };
+            const upcoming = [];   //これから届くお知らせ
+            REMINDERS.forEach(function (r) {
+                task[r.kind] = remain <= r.before;
+                if (remain > r.before) {
+                    upcoming.push(r.label + "前");
+                }
+            });
+            const taskRef = push(tasksRef);
+            const taskId = taskRef.key;
+            set(taskRef, task);
+
+            //自分のメッセージ（右側）
+            set(push(msgsRef), {
+                type: "task",
+                taskId: taskId,
+                text: text,
+                priority: priority,
+                deadline: deadline,
+                time: serverTimestamp()
+            });
+
+            //Botからの返事（左側）
+            let reply;
+            if (upcoming.length > 0) {
+                reply = "登録しました。期限の" + upcoming.join("・") + "にお知らせします。";
+            } else {
+                reply = "登録しました。期限まで3分を切っています。急ぎましょう！";
+            }
+            set(push(msgsRef), {
+                type: "bot",
+                taskId: taskId,
+                text: reply,
+                time: serverTimestamp()
+            });
+
+            $("#text").val("").focus();
+        }
+
+        //クリックで送信
+        $("#send").on("click", sendTask);
+
+        //Enterで送信（Shift+Enterは改行、日本語変換中は無視）
+        $("#text").on("keydown", function (e) {
+            if (e.originalEvent.isComposing || e.keyCode === 229) {
+                return;
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                sendTask();
+            }
+        });
+
+        // ===== リマインダー =====
+        let tasks = {};   //最新のタスク一覧（Firebaseと常に同期）
+
+        //タスクが変わるたびに一覧を更新して、お知らせの時刻を過ぎていないか確認
+        onValue(tasksRef, function (snapshot) {
+            tasks = snapshot.val() || {};
+            checkReminders();
+        });
+
+        //30秒ごとにも確認
+        setInterval(checkReminders, 30 * 1000);
+
+        function checkReminders() {
+            const now = Date.now();
+            for (const id in tasks) {
+                const t = tasks[id];
+                REMINDERS.forEach(function (r) {
+                    if (!t[r.kind] && now >= t.deadline - r.before) {
+                        fireReminder(id, r);
+                    }
+                });
+            }
+        }
+
+        //お知らせを送る（r は REMINDERS の1行）
+        async function fireReminder(id, r) {
+            const kind = r.kind;
+            //「まだ送っていない」なら「送った」に書き換える
+            //トランザクションを使うので、タブを2つ開いていても二重に送られない
+            const result = await runTransaction(ref(db, "taskapp/tasks/" + id), function (t) {
+                if (t === null || t[kind]) {
+                    return;   //削除済み、または送信済みなら何もしない
+                }
+                t[kind] = true;
+                return t;
+            });
+            if (!result.committed) {
+                return;
+            }
+
+            const t = result.snapshot.val();
+            const now = Date.now();
+
+            //ページを閉じている間に期限を過ぎていたら送らない
+            if (now >= t.deadline) {
+                return;
+            }
+            //もっと直前のお知らせの時刻もすでに過ぎていたら、こちらは省く
+            //（例：開いた時点で残り2分なら、24時間前・1時間前は出さず3分前だけ出す）
+            const laterIsDue = REMINDERS.some(function (other) {
+                return other.before < r.before && now >= t.deadline - other.before;
+            });
+            if (laterIsDue) {
+                return;
+            }
+
+            set(push(msgsRef), {
+                type: "remind",
+                kind: kind,
+                taskId: id,
+                text: t.text,
+                priority: t.priority,
+                deadline: t.deadline,
+                time: serverTimestamp()
+            });
+        }
+
+        // ===== 表示 =====
+        onChildAdded(msgsRef, function (data) {
+            const m = data.val();
+            const key = data.key;
+            const isMine = (m.type === "task");
+
+            const $item = $('<div class="msg">')
+                .attr("data-key", key)
+                .attr("data-task-id", m.taskId || "");
+            if (isMine) {
+                $item.addClass("mine");
+            }
+
+            //相手側（Bot・リマインダー）のアイコン
+            if (!isMine) {
+                $item.append($('<div class="icon">').text(m.type === "remind" ? "⏰" : "🤖"));
+            }
+
+            const $body = $('<div class="body">');
+            if (!isMine) {
+                $body.append($('<p class="uname">').text(m.type === "remind" ? "リマインダー" : "タスクBot"));
+            }
+
+            //吹き出しの中身
+            const $bubble = $('<div class="bubble">');
+            if (m.type === "remind") {
+                $bubble.addClass("remind");
+                const r = REMINDERS.find(function (x) { return x.kind === m.kind; });
+                $bubble.append($('<p class="remind-title">')
+                    .text("期限まであと" + (r ? r.label : "少し") + "です"));
+            }
+            if (m.type === "task" || m.type === "remind") {
+                $bubble.append($('<span class="badge">').addClass(m.priority).text("重要度：" + PRIORITY_LABEL[m.priority]));
+                $bubble.append($('<p class="text">').text(m.text));
+                $bubble.append($('<p class="deadline">').text("期限：" + formatDeadline(m.deadline)));
+            } else {
+                $bubble.append($('<p class="text">').text(m.text));
+            }
+
+            //吹き出し＋時刻
+            const $row = $('<div class="bubble-row">');
+            $row.append($bubble);
+            $row.append($('<span class="time">').text(formatTime(m.time)));
+            $body.append($row);
+
+            //削除ボタンは自分のタスクにだけつける
+            if (isMine) {
+                $body.append($('<button class="delete">').text("削除"));
+            }
+
+            $item.append($body);
+            $("#output").append($item);
+            $("#output").scrollTop($("#output")[0].scrollHeight);
+        });
+
+        // ===== 削除：タスクと、それに関係するメッセージをまとめて消す =====
+        $("#output").on("click", ".delete", function () {
+            const taskId = $(this).closest(".msg").attr("data-task-id");
+            if (!confirm("このタスクを削除しますか？（リマインダーも止まります）")) {
+                return;
+            }
+            remove(ref(db, "taskapp/tasks/" + taskId));
+            $('.msg[data-task-id="' + taskId + '"]').each(function () {
+                remove(ref(db, "taskapp/messages/" + $(this).attr("data-key")));
+            });
+        });
+
+        //Firebaseで消えたら画面からも消す
+        onChildRemoved(msgsRef, function (data) {
+            $('.msg[data-key="' + data.key + '"]').remove();
+        });
+    </script>
+</body>
+
+</html>
